@@ -1,0 +1,88 @@
+# CI 模板。原则：本地和 CI 跑同一条命令（下面的 `npm run ci`），CI 绿才允许合并。
+# 不是 Node 项目：把 setup-node / npm 两步换成你项目的安装和检查命令即可，其余不动。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # 私有仓库按分钟计费时，纯文档改动不跑；公开仓库可以删掉这几行。
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  workflow_dispatch:
+
+# 默认只读。哪一步需要写（比如发布 Release），就只给那个 job 单独加权限。
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # 密钥扫描：用 gitleaks 命令行扫当前代码，扫到疑似密钥就让 CI 变红。
+  # 直接跑命令行而不用官方 gitleaks-action，因为那个 action 对组织账号的私有仓库要商业许可证。
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: 密钥扫描
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            dir /repo --config /repo/.gitleaks.toml --redact --no-banner
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      # 模板仓库本身没有 package.json，下面几步会跳过；套用到你的项目后自动生效。
+      - uses: actions/setup-node@v5
+        if: hashFiles('package.json') != ''
+        with:
+          node-version: 22
+          cache: npm
+      - name: 安装依赖
+        if: hashFiles('package.json') != ''
+        run: npm ci
+      - name: 类型检查、依赖方向、单测、构建
+        if: hashFiles('package.json') != ''
+        run: npm run ci
+
+      # 有界面的项目：在这里加端到端测试，并把截图作为 artifact 上传，PR 描述里贴链接。
+      # - run: npx playwright install --with-deps chromium
+      # - run: npm run e2e
+      # - uses: actions/upload-artifact@v4
+      #   if: ${{ !cancelled() }}
+      #   with: { name: e2e-report, path: playwright-report/, retention-days: 14 }
+
+  # 合并即发布（可选）：main 合入后打包发到名为 deploy 的 Release，服务器定时来取。
+  # 流程和回滚契约见 deploy/README.md。不需要部署就删掉这个 job。
+  # release:
+  #   needs: [secrets, test]
+  #   if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  #   runs-on: ubuntu-latest
+  #   permissions:
+  #     contents: write   # 只有这个 job 能写，用来发 Release
+  #   steps:
+  #     - uses: actions/checkout@v5
+  #     - run: echo "BUILD_ID=${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+  #     - run: <你的构建命令，产物放到 out/app/>
+  #     - name: 打包并算校验和
+  #       run: |
+  #         echo "$BUILD_ID" > out/app/BUILD_ID
+  #         tar czf out/app.tar.gz -C out app
+  #         (cd out && sha256sum app.tar.gz > app.tar.gz.sha256)
+  #         cp out/app/BUILD_ID out/BUILD_ID
+  #     - name: 发布到 deploy Release（每次覆盖）
+  #       env:
+  #         GH_TOKEN: ${{ github.token }}
+  #       run: |
+  #         gh release delete deploy --cleanup-tag -y || true
+  #         gh release create deploy out/app.tar.gz out/app.tar.gz.sha256 out/BUILD_ID \
+  #           --target "$GITHUB_SHA" --prerelease --title "部署包 $BUILD_ID" \
+  #           --notes "main@$GITHUB_SHA 的构建包，服务器自动拉取部署。不要手动编辑。"
